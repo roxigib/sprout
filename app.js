@@ -149,10 +149,15 @@ const volUnit = () => (isOz() ? 'oz' : 'ml');
 const volIn = ml => (isOz() ? round(ml / ML_PER_OZ, 2) : Math.round(ml));
 const volToMl = v => (isOz() ? v * ML_PER_OZ : v);
 const volOut = ml => (isOz() ? `${round(ml / ML_PER_OZ, 1)} oz` : `${Math.round(ml)} ml`);
+// Grams -> whole pounds + ounces (to 0.1 oz), never showing "16 oz".
+function lbOz(g) {
+  const tot = round(g / G_PER_OZ, 1), lb = Math.floor(tot / 16);
+  return { lb, oz: round(tot - lb * 16, 1) };
+}
 function weightOut(g) {
   if (!isImp()) return `${round(g / 1000, 3)} kg`;
-  const oz = g / G_PER_OZ, lb = Math.floor(oz / 16);
-  return `${lb} lb ${round(oz - lb * 16, 1)} oz`;
+  const { lb, oz } = lbOz(g);
+  return `${lb} lb ${oz} oz`;
 }
 const lenOut = cm => (isImp() ? `${round(cm / CM_PER_IN, 2)} in` : `${round(cm, 1)} cm`);
 
@@ -784,8 +789,8 @@ const GROWTH = {
   head: { title: 'Head circumference', who: 'head', toStd: cm => cm, fromStd: cm => cm, out: lenOut },
 };
 const GROWTH_MAX_DAYS = 730.5;
-const BANDS = [3, 15, 50, 85, 97];
-const Z_OF = { 3: -1.88079, 15: -1.03643, 50: 0, 85: 1.03643, 97: 1.88079 };
+const BANDS = [10, 25, 50, 75, 90];
+const Z_OF = { 10: -1.28155, 25: -0.67449, 50: 0, 75: 0.67449, 90: 1.28155 };
 function lmsAt(table, days) {
   if (days <= table[0][0]) return table[0].slice(1);
   for (let i = 1; i < table.length; i++) {
@@ -852,8 +857,8 @@ function percentileChart(k, pts) {
   const N = 48, ages = Array.from({ length: N + 1 }, (_, i) => (x1 * i) / N);
   const curves = Object.fromEntries(BANDS.map(b => [b, ages.map(a => disp(valAtZ(lmsAt(table, a), Z_OF[b])))]));
   const vals = pts.map(p => disp(p.v));
-  let y0 = Math.min(...curves[3], ...vals), y1 = Math.max(...curves[97], ...vals);
-  const pad = (y1 - y0) * 0.04; y0 -= pad; y1 += pad;
+  let y0 = Math.min(...curves[10], ...vals), y1 = Math.max(...curves[90], ...vals);
+  const pad = (y1 - y0) * 0.08; y0 -= pad; y1 += pad;
   const X = d => L + (d / x1) * (W - L - R);
   const Y = v => T + (1 - (v - y0) / (y1 - y0)) * (H - T - B);
   const path = (arr) => arr.map((v, i) => `${i ? 'L' : 'M'}${round(X(ages[i]), 1)},${round(Y(v), 1)}`).join('');
@@ -864,17 +869,21 @@ function percentileChart(k, pts) {
   const xs = x1 <= 70 ? 7 : x1 <= 200 ? 30.4375 : x1 <= 400 ? 61 : 91.3, xt = [];
   for (let d = 0; d <= x1 + 0.5; d += xs) xt.push(d);
   const xl = d => (d === 0 ? 'Birth' : xs === 7 ? `${Math.round(d / 7)}w` : `${Math.round(d / 30.4375)}m`);
+  // Right-edge percentile labels, nudged apart so they never overlap.
+  const labelYs = [...BANDS].reverse().map(b => [b, Y(curves[b][N])]);
+  for (let i = 1; i < labelYs.length; i++) labelYs[i][1] = Math.max(labelYs[i][1], labelYs[i - 1][1] + 11);
   const sel = S.sel[k] != null && pts[S.sel[k]] ? S.sel[k] : null;
   const pSel = sel != null ? pts[sel] : null;
   return `<svg class="line-chart pct-chart" viewBox="0 0 ${W} ${H}" role="img" aria-label="${G.title} by age compared with WHO percentiles">
-    <path class="band-o" d="${band(3, 97)}"/><path class="band-i" d="${band(15, 85)}"/>
+    <path class="band-o" d="${band(10, 90)}"/><path class="band-i" d="${band(25, 75)}"/>
     ${yt.map((v, i) => `<line class="grid-l" x1="${L}" x2="${W - R}" y1="${Y(v)}" y2="${Y(v)}"/><text x="${L - 6}" y="${Y(v) + 4}" text-anchor="end">${v}${i === yt.length - 1 ? ` ${unit}` : ''}</text>`).join('')}
     ${xt.map(d => `<text x="${X(d)}" y="${H - 8}" text-anchor="${d === 0 ? 'start' : 'middle'}">${xl(d)}</text>`).join('')}
-    ${BANDS.map(b => `<path class="pc ${b === 50 ? 'mid' : ''}" d="${path(curves[b])}"/><text class="pl" x="${W - R + 4}" y="${Y(curves[b][N]) + 4}">${b}${b === 3 ? 'rd' : 'th'}</text>`).join('')}
+    ${BANDS.map(b => `<path class="pc ${b === 50 ? 'mid' : ''}" d="${path(curves[b])}"/>`).join('')}
+    ${labelYs.map(([b, y]) => `<text class="pl" x="${W - R + 4}" y="${round(y + 4, 1)}">${b}th</text>`).join('')}
     ${pts.length > 1 ? `<polyline class="ln" points="${pts.map(p => `${X(p.days)},${Y(disp(p.v))}`).join(' ')}"/>` : ''}
     ${pts.map((p, i) => `<circle class="pt" cx="${X(p.days)}" cy="${Y(disp(p.v))}" r="${sel === i ? 6.5 : 4.5}"/><circle cx="${X(p.days)}" cy="${Y(disp(p.v))}" r="16" fill="transparent" data-action="gpt" data-m="${k}" data-i="${i}"/>`).join('')}
   </svg>
-  <div class="readout">${pSel ? `${fmtDate(pSel.e.start)} · ${ageLabel(pSel.days)}: <b>${G.out(pSel.e.data[k])}</b> · ${pctLabel(pSel.pct)}` : 'Shaded: 3rd–97th and 15th–85th percentiles. Tap a point for details.'}</div>`;
+  <div class="readout">${pSel ? `${fmtDate(pSel.e.start)} · ${ageLabel(pSel.days)}: <b>${G.out(pSel.e.data[k])}</b> · ${pctLabel(pSel.pct)}` : 'Lines: 10th, 25th, 50th, 75th and 90th percentiles. Dots: your measurements. Tap a dot for details.'}</div>`;
 }
 
 // ---------- Settings ----------
@@ -1032,8 +1041,8 @@ function formHTML(type, e) {
       const src = e ? d : {};
       let w;
       if (isImp()) {
-        const g = src.weight, oz2 = g ? g / G_PER_OZ : null, lb = oz2 != null ? Math.floor(oz2 / 16) : '';
-        w = `${label('Weight')}<div class="two"><div>${stepper('wlb', lb, 1, 'lb')}</div><div>${stepper('woz', oz2 != null ? round(oz2 - lb * 16, 1) : '', 0.5, 'oz', 1)}</div></div>`;
+        const v = src.weight ? lbOz(src.weight) : { lb: '', oz: '' };
+        w = `${label('Weight')}${stepper('wlb', v.lb, 1, 'lb')}${stepper('woz', v.oz, 0.5, 'oz', 1)}`;
       } else w = label('Weight') + stepper('wkg', src.weight ? round(src.weight / 1000, 3) : '', 0.01, 'kg', 3);
       const l = v => (v ? (isImp() ? round(v / CM_PER_IN, 2) : round(v, 1)) : '');
       const lu = isImp() ? 'in' : 'cm', ls = isImp() ? 0.25 : 0.5, ld = isImp() ? 2 : 1;
@@ -1203,7 +1212,13 @@ document.addEventListener('click', ev => {
   } else if (b.dataset.delta) {
     const w = b.closest('.stepper'), inp = w.querySelector('input');
     const step = +w.dataset.step, dec = +w.dataset.dec;
-    const v = (parseFloat(inp.value) || 0) + step * +b.dataset.delta;
+    let v = (parseFloat(inp.value) || 0) + step * +b.dataset.delta;
+    const lbInp = inp.name === 'woz' && sheet().querySelector('input[name="wlb"]');
+    if (lbInp) { // 16 oz -> +1 lb, and below 0 oz borrows a pound
+      const lb = parseFloat(lbInp.value) || 0;
+      if (v >= 16) { v -= 16; lbInp.value = lb + 1; }
+      else if (v < 0 && lb >= 1) { v += 16; lbInp.value = lb - 1; }
+    }
     inp.value = Math.max(0, round(v, Math.max(dec, 2))).toString();
     inp.dispatchEvent(new Event('input', { bubbles: true }));
     vibrate(6);

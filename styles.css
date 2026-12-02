@@ -306,6 +306,6 @@ main { padding: 4px 16px 24px; max-width: 640px; margin: 0 auto; outline: none; 
 /* Growth percentile charts (WHO bands) */
 .pct-chart .band-o { fill: var(--c-growth); opacity: .08; }
 .pct-chart .band-i { fill: var(--c-growth); opacity: .12; }
-.pct-chart .pc { fill: none; stroke: var(--ink-3); stroke-width: 1; opacity: .55; }
+.pct-chart .pc { fill: none; stroke: var(--ink-3); stroke-width: 1; opacity: .7; }
 .pct-chart .pc.mid { stroke-dasharray: 4 3; opacity: .9; }
 .pct-chart .pl { font-size: 10px; }
