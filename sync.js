@@ -101,7 +101,7 @@ export async function start(config, app) {
   function pushProfile() {
     if (!famId) return;
     const s = app.state().settings;
-    fire(setDoc(metaDoc('profile'), clean({ babyName: s.babyName || 'Baby', birth: s.birth ?? null, updated: s.profileUpdated || Date.now() })));
+    fire(setDoc(metaDoc('profile'), clean({ babyName: s.babyName || 'Baby', birth: s.birth ?? null, sex: s.sex ?? null, updated: s.profileUpdated || Date.now() })));
   }
   const me = () => ({ email: lower(st.user.email), name: st.user.displayName || '' });
 

@@ -72,7 +72,7 @@ const DB = {
 };
 
 const DEFAULTS = {
-  babyName: 'Baby', birth: null, vol: 'ml', measure: 'metric', theme: 'auto',
+  babyName: 'Baby', birth: null, sex: null, vol: 'ml', measure: 'metric', theme: 'auto',
   sumMode: '24h', lastBackup: null, recentMeds: [], bottleLast: null, bottleKind: 'breast', installDismissed: false,
 };
 const S = {
@@ -96,7 +96,7 @@ async function updateEntry(e) {
 async function deleteEntry(id) { S.entries = S.entries.filter(x => x.id !== id); await DB.del(id); Sync?.pushDelete(id); }
 const saveSettings = () => DB.set('settings', S.settings);
 async function saveTimers() { S.timers.updated = Date.now(); await DB.set('timers', S.timers); Sync?.pushTimers(); }
-// Baby name & birth date are shared with the family; units/theme stay per phone.
+// Baby name, birth date & sex are shared with the family; units/theme stay per phone.
 async function saveProfile() { S.settings.profileUpdated = Date.now(); await saveSettings(); Sync?.pushProfile(); }
 
 // ---------- Applying changes that arrive from the shared log ----------
@@ -135,7 +135,7 @@ const syncBridge = {
     await DB.set('timers', S.timers); renderSoon();
   },
   async applyProfile(p) {
-    Object.assign(S.settings, { babyName: p.babyName || 'Baby', birth: p.birth ?? null, profileUpdated: p.updated });
+    Object.assign(S.settings, { babyName: p.babyName || 'Baby', birth: p.birth ?? null, sex: p.sex ?? null, profileUpdated: p.updated });
     await saveSettings(); renderSoon();
   },
 };
@@ -489,6 +489,7 @@ function renderHome() {
     </div>
 
     ${renderSummary()}
+    ${renderPlan()}
     ${renderPredictions()}
   `;
 }
@@ -593,6 +594,111 @@ function renderPredictions() {
     <div class="note">Estimates from baby’s age and your logs. Newborn sleep is irregular, so treat these as a guide and follow baby’s cues.</div></div>`;
 }
 
+// ---------- Today's plan ----------
+// Typical daytime nap length: median of recent naps, or an age-based default.
+function napLength(now) {
+  const naps = finishedSleeps().filter(e => {
+    const h = new Date(e.start).getHours(), len = e.end - e.start;
+    return e.start > now - 4 * DAY && h >= 7 && h < 18 && len >= 15 * MIN && len <= 4 * HOUR;
+  }).map(e => e.end - e.start);
+  if (naps.length >= 3) return { ms: median(naps.slice(-12)), personalized: true };
+  const a = ageDays() ?? 0;
+  return { ms: (a < 90 ? 60 : a < 180 ? 75 : 90) * MIN, personalized: false };
+}
+
+// Actual feeds/sleeps so far today, then estimated feeds and naps until bedtime.
+function buildPlan(now) {
+  const day0 = startOfDay(now), items = [];
+  for (const e of S.entries) {
+    if (e.start < day0 || e.start > now) continue;
+    if (isFeed(e)) items.push({ t: e.start, kind: 'feed', e });
+    else if (e.type === 'sleep') items.push({ t: e.start, kind: 'sleep', e });
+  }
+  if (S.timers.sleep) items.push({ t: S.timers.sleep.start, kind: 'sleep', running: true });
+  if (S.timers.nurse) items.push({ t: S.timers.nurse.startedAt, kind: 'feed', running: true });
+
+  const bed = predictBedtime(now), f = predictFeed(now), p = predictNap(now), nap = napLength(now);
+  // predictBedtime rolls over to tomorrow once tonight's window has passed; treat that as night too.
+  const tonight = bed.start - now > 12 * HOUR ? bed.start - DAY : bed.start;
+  const night = new Date(now).getHours() < 6 || now >= tonight;
+  // Overnight: show the next few feeds only. Daytime: plan until bedtime.
+  const horizon = night ? now + 8 * HOUR : bed.start;
+  const est = [];
+
+  if (f) {
+    let t = S.timers.nurse ? S.timers.nurse.startedAt + f.interval : Math.max(f.next, now), n = 0;
+    while (t < horizon && n < (night ? 3 : 12)) { est.push({ t, kind: 'feed', due: n === 0 && t <= now }); t += f.interval; n++; }
+  }
+
+  let napNote = '';
+  if (!night) {
+    const [lo, hi] = ageWindow();
+    let wake = null, center = ((lo + hi) / 2) * MIN, half = ((hi - lo) / 2) * MIN;
+    if (p.asleep) {
+      wake = Math.max(now + 5 * MIN, p.since + nap.ms);
+      est.push({ t: wake, kind: 'wake' });
+    } else if (!p.none && !p.stale) {
+      wake = p.lastEnd; center = (p.start + p.end) / 2 - p.lastEnd; half = (p.end - p.start) / 2;
+    } else napNote = 'Log a sleep to see estimated nap times.';
+    for (let i = 0; wake != null && i < 8; i++) {
+      let mid = wake + center;
+      if (mid > bed.start - 45 * MIN) break;
+      if (mid + half < now) {
+        // Still awake past the first window: the nap is overdue, plan the rest from now.
+        est.push({ t: now, kind: 'nap', overdue: true, len: nap.ms });
+        mid = now;
+      } else est.push({ t: Math.max(mid - half, now), kind: 'nap', from: mid - half, to: mid + half, len: nap.ms });
+      wake = mid + nap.ms;
+    }
+    est.push({ t: bed.start, kind: 'bed', from: bed.start, to: bed.end });
+  }
+
+  items.sort((a, b) => a.t - b.t); est.sort((a, b) => a.t - b.t);
+  return { items, est, night, napNote, nap, f };
+}
+
+function renderPlan() {
+  const now = Date.now(), { items, est, night, napNote, nap, f } = buildPlan(now);
+  if (!items.length && !est.length) return '';
+  const hidden = S.planAll ? 0 : Math.max(0, items.length - 3);
+  const row = (time, ico, cls, title, sub, faint) =>
+    `<div class="plan-row ${faint ? 'est' : ''}"><span class="pt">${time}</span><span class="pd" style="--c:var(--c-${cls})"></span>
+      <span class="pi">${ico}</span><span class="pm"><span class="ptl">${title}</span>${sub ? `<span class="psub">${sub}</span>` : ''}</span></div>`;
+
+  const actual = items.slice(hidden).map(it => {
+    if (it.kind === 'sleep') {
+      const sub = it.running ? `asleep ${fmtDur(now - it.t)}` : `${fmtDur(it.e.end - it.e.start)} · until ${fmtTime(it.e.end)}`;
+      return row(fmtTime(it.t), '😴', 'sleep', it.running ? 'Sleeping now' : 'Slept', sub, false);
+    }
+    if (it.running) return row(fmtTime(it.t), '🤱', 'nurse', 'Nursing now', '', false);
+    return row(fmtTime(it.t), entryIcon(it.e), entryCls(it.e), esc(entryTitle(it.e)), esc(entryDetail(it.e)), false);
+  }).join('');
+
+  const future = est.map(it => {
+    switch (it.kind) {
+      case 'feed': return row(it.due ? 'now' : `~${fmtTime(it.t)}`, '🍼', 'bottle', it.due ? 'Feed due' : 'Feed', '', true);
+      case 'wake': return row(`~${fmtTime(it.t)}`, '🌤️', 'sleep', 'Likely wakes', '', true);
+      case 'nap': return it.overdue
+        ? row('now', '😴', 'sleep', 'Nap window · overdue', `awake longer than usual · ~${fmtDur(it.len)}`, true)
+        : row(`~${fmtTime(it.t)}`, '😴', 'sleep', 'Nap window', `${fmtTime(it.from)} – ${fmtTime(it.to)} · ~${fmtDur(it.len)}`, true);
+      case 'bed': return row(`~${fmtTime(it.from)}`, '🌙', 'sleep', 'Bedtime', `${fmtTime(it.from)} – ${fmtTime(it.to)}`, true);
+    }
+    return '';
+  }).join('');
+
+  const basis = [
+    f && (f.personalized ? `feeds about every ${fmtDur(f.interval)}` : `feeds ~every ${fmtDur(f.interval)} (typical)`),
+    !night && `naps ~${fmtDur(nap.ms)}${nap.personalized ? '' : ' (typical)'}`,
+  ].filter(Boolean).join(', ');
+  return `<h2>Today’s plan</h2><div class="card plan">
+    ${hidden ? `<button class="plan-more" data-action="plan-all">Show ${hidden} earlier</button>` : ''}
+    ${actual}
+    ${actual && future ? `<div class="plan-now"><span>now ${fmtTime(now)}</span></div>` : ''}
+    ${future}
+    <div class="note">${night ? 'Overnight: showing the next few feeds. The day plan starts after the morning wake-up. ' : ''}${napNote ? napNote + ' ' : ''}Estimates${basis ? ` (${basis})` : ''} update as you log. Follow baby’s cues.</div>
+  </div>`;
+}
+
 // ---------- Timeline ----------
 const FILTERS = [['all', 'All'], ['feeds', '🍼 Feeds'], ['diaper', '🧷 Diapers'], ['sleep', '😴 Sleep'], ['pump', '🥛 Pump'], ['med', '💊 Meds'], ['growth', '📏 Growth']];
 const matchFilter = (e, f) => f === 'all' || (f === 'feeds' ? isFeed(e) : e.type === f);
@@ -657,40 +763,118 @@ function renderGrowth() {
   const g = S.entries.filter(e => e.type === 'growth').sort((a, b) => a.start - b.start);
   let html = '<h2>Growth</h2>';
   if (!g.length) return html + `<div class="card empty">No measurements yet.<br><button class="btn primary" style="margin-top:12px" data-action="open" data-type="growth">📏 Add measurement</button></div>`;
-  const w = g.filter(e => e.data.weight);
-  html += '<div class="card chart-card">';
-  if (w.length) {
-    const first = w[0], last = w[w.length - 1];
-    const pct = ((last.data.weight - first.data.weight) / first.data.weight) * 100;
-    const isBirth = S.settings.birth && Math.abs(first.start - S.settings.birth) < 1.5 * DAY;
-    html += `<div class="card-title"><span>Weight</span></div><div class="headline">${weightOut(last.data.weight)}<small>${fmtDate(last.start)}</small></div>`;
-    if (w.length > 1) html += `<div class="why muted small">${pct >= 0 ? '+' : ''}${round(pct, 1)}% since ${isBirth ? 'birth weight' : 'first weigh-in'} (${weightOut(first.data.weight)})</div>`;
-    if (w.length > 1) html += weightChart(w);
+  const { birth, sex } = S.settings;
+  if (!birth || !sex) {
+    html += `<div class="card"><div class="small">To compare with the WHO growth charts and see percentiles, set ${!birth ? 'the birth date in Settings' : 'whether your baby is a girl or a boy'}.</div>
+      ${birth ? `<div class="two" style="margin-top:10px"><button class="btn full" data-action="set-sex" data-val="girl">Girl</button><button class="btn full" data-action="set-sex" data-val="boy">Boy</button></div>` : ''}</div>`;
   }
-  html += `<table class="table"><thead><tr><th>Date</th><th>Weight</th><th>Length</th><th>Head</th></tr></thead><tbody>
+  for (const k of ['weight', 'length', 'head']) html += growthCard(k, g.filter(e => e.data[k]));
+  html += `<div class="card"><table class="table"><thead><tr><th>Date</th><th>Weight</th><th>Length</th><th>Head</th></tr></thead><tbody>
     ${[...g].reverse().map(e => `<tr data-action="edit" data-id="${e.id}"><td>${fmtDate(e.start)}</td><td>${e.data.weight ? weightOut(e.data.weight) : '—'}</td><td>${e.data.length ? lenOut(e.data.length) : '—'}</td><td>${e.data.head ? lenOut(e.data.head) : '—'}</td></tr>`).join('')}
     </tbody></table>
-    <button class="btn full" style="margin-top:10px" data-action="open" data-type="growth">📏 Add measurement</button></div>`;
+    <button class="btn full" style="margin-top:10px" data-action="open" data-type="growth">📏 Add measurement</button></div>
+    ${birth && sex ? '<p class="muted small" style="text-align:center">Percentiles use the WHO Child Growth Standards (birth to 2 years). One measurement is a snapshot; your care team looks at the trend.</p>' : ''}`;
   return html;
 }
 
-function weightChart(w) {
-  const W = 340, H = 150, L = 44, R = 12, T = 12, B = 24;
-  const xs = w.map(e => e.start), ys = w.map(e => e.data.weight);
-  const x0 = Math.min(...xs), x1 = Math.max(...xs) || x0 + 1;
-  let y0 = Math.min(...ys), y1 = Math.max(...ys);
-  const padY = Math.max((y1 - y0) * 0.15, 50); y0 -= padY; y1 += padY;
-  const X = t => L + ((t - x0) / (x1 - x0 || 1)) * (W - L - R);
+// ---------- WHO growth standards (LMS method) ----------
+const GROWTH = {
+  weight: { title: 'Weight', who: 'weight', toStd: g => g / 1000, fromStd: kg => kg * 1000, out: weightOut },
+  length: { title: 'Length', who: 'length', toStd: cm => cm, fromStd: cm => cm, out: lenOut },
+  head: { title: 'Head circumference', who: 'head', toStd: cm => cm, fromStd: cm => cm, out: lenOut },
+};
+const GROWTH_MAX_DAYS = 730.5;
+const BANDS = [3, 15, 50, 85, 97];
+const Z_OF = { 3: -1.88079, 15: -1.03643, 50: 0, 85: 1.03643, 97: 1.88079 };
+function lmsAt(table, days) {
+  if (days <= table[0][0]) return table[0].slice(1);
+  for (let i = 1; i < table.length; i++) {
+    const [d1, ...b] = table[i];
+    if (days <= d1) { const [d0, ...a] = table[i - 1], f = (days - d0) / (d1 - d0); return a.map((v, j) => v + (b[j] - v) * f); }
+  }
+  return table[table.length - 1].slice(1);
+}
+const zOf = ([L, M, S], x) => (Math.abs(L) < 1e-6 ? Math.log(x / M) / S : ((x / M) ** L - 1) / (L * S));
+const valAtZ = ([L, M, S], z) => (Math.abs(L) < 1e-6 ? M * Math.exp(S * z) : M * (1 + L * S * z) ** (1 / L));
+function normCdf(z) { // Abramowitz & Stegun 7.1.26
+  const t = 1 / (1 + 0.3275911 * Math.abs(z) / Math.SQRT2);
+  const y = 1 - (((((1.061405429 * t - 1.453152027) * t) + 1.421413741) * t - 0.284496736) * t + 0.254829592) * t * Math.exp(-z * z / 2);
+  return z >= 0 ? (1 + y) / 2 : (1 - y) / 2;
+}
+function pctLabel(p) {
+  if (p < 0.1) return 'below the 0.1st percentile';
+  if (p > 99.9) return 'above the 99.9th percentile';
+  const n = p < 1 || p > 99 ? round(p, 1) : Math.round(p);
+  const s = Number.isInteger(n) ? ({ 1: 'st', 2: 'nd', 3: 'rd' }[n % 100 > 10 && n % 100 < 14 ? 0 : n % 10] || 'th') : 'th';
+  return `${n}${s} percentile`;
+}
+const ageLabel = d => (d < 14 ? `${Math.round(d)} day${Math.round(d) === 1 ? '' : 's'}` : d < 91 ? `${Math.floor(d / 7)} weeks` : `${round(d / 30.4375, 1)} months`);
+function growthPoint(k, e) {
+  const days = (e.start - S.settings.birth) / DAY;
+  const p = { e, days, v: GROWTH[k].toStd(e.data[k]) };
+  const table = self.WHO_GROWTH?.[GROWTH[k].who]?.[S.settings.sex];
+  if (table && days >= 0 && days <= GROWTH_MAX_DAYS) p.pct = normCdf(zOf(lmsAt(table, days), p.v)) * 100;
+  return p;
+}
+// Nice tick step for a value span in display units.
+function niceStep(span, n = 4) {
+  const raw = span / n, mag = 10 ** Math.floor(Math.log10(raw)), r = raw / mag;
+  return (r < 1.5 ? 1 : r < 3 ? 2 : r < 7 ? 5 : 10) * mag;
+}
+
+function growthCard(k, list) {
+  const G = GROWTH[k];
+  let html = `<div class="card chart-card"><div class="card-title"><span>${G.title}</span></div>`;
+  if (!list.length) return html + `<div class="small muted">No ${G.title.toLowerCase()} measurements yet.</div></div>`;
+  const { birth, sex } = S.settings, ok = birth && sex && self.WHO_GROWTH;
+  const pts = ok ? list.map(e => growthPoint(k, e)) : [];
+  const last = list[list.length - 1], lp = pts[pts.length - 1];
+  html += `<div class="headline">${G.out(last.data[k])}<small>${fmtDate(last.start)}</small></div>`;
+  if (lp?.pct != null) html += `<div class="why small"><b>${pctLabel(lp.pct)}</b> for ${sex === 'girl' ? 'girls' : 'boys'} at ${ageLabel(lp.days)}</div>`;
+  else if (ok && lp) html += `<div class="why muted small">${lp.days < 0 ? 'Measured before the birth date.' : 'Past 2 years, beyond these charts.'}</div>`;
+  if (k === 'weight' && list.length > 1) {
+    const first = list[0], pct = ((last.data.weight - first.data.weight) / first.data.weight) * 100;
+    const isBirth = birth && Math.abs(first.start - birth) < 1.5 * DAY;
+    html += `<div class="why muted small">${pct >= 0 ? '+' : ''}${round(pct, 1)}% since ${isBirth ? 'birth weight' : 'first weigh-in'} (${weightOut(first.data.weight)})</div>`;
+  }
+  const inRange = pts.filter(p => p.pct != null);
+  return html + (inRange.length ? percentileChart(k, inRange) : '') + '</div>';
+}
+
+function percentileChart(k, pts) {
+  const G = GROWTH[k], table = self.WHO_GROWTH[G.who][S.settings.sex];
+  const W = 340, H = 210, L = 40, R = 34, T = 10, B = 26;
+  const maxAge = Math.max(...pts.map(p => p.days));
+  const x1 = clamp(Math.max(maxAge * 1.2, maxAge + 14, 42), 42, GROWTH_MAX_DAYS);
+  // Display units: kg/lb for weight, cm/in for lengths.
+  const disp = k === 'weight' ? (isImp() ? v => v * 1000 / G_PER_OZ / 16 : v => v) : (isImp() ? v => v / CM_PER_IN : v => v);
+  const unit = k === 'weight' ? (isImp() ? 'lb' : 'kg') : (isImp() ? 'in' : 'cm');
+  const N = 48, ages = Array.from({ length: N + 1 }, (_, i) => (x1 * i) / N);
+  const curves = Object.fromEntries(BANDS.map(b => [b, ages.map(a => disp(valAtZ(lmsAt(table, a), Z_OF[b])))]));
+  const vals = pts.map(p => disp(p.v));
+  let y0 = Math.min(...curves[3], ...vals), y1 = Math.max(...curves[97], ...vals);
+  const pad = (y1 - y0) * 0.04; y0 -= pad; y1 += pad;
+  const X = d => L + (d / x1) * (W - L - R);
   const Y = v => T + (1 - (v - y0) / (y1 - y0)) * (H - T - B);
-  const ticks = [y0 + (y1 - y0) * 0.15, (y0 + y1) / 2, y1 - (y1 - y0) * 0.15];
-  const tickLbl = v => (isImp() ? `${round(v / G_PER_OZ / 16, 1)} lb` : `${round(v / 1000, 2)} kg`);
-  const sel = S.sel.weight;
-  return `<svg class="line-chart" viewBox="0 0 ${W} ${H}" role="img" aria-label="Weight over time">
-    ${ticks.map(v => `<line class="grid-l" x1="${L}" x2="${W - R}" y1="${Y(v)}" y2="${Y(v)}"/><text x="${L - 6}" y="${Y(v) + 4}" text-anchor="end">${tickLbl(v)}</text>`).join('')}
-    <text x="${L}" y="${H - 6}">${fmtDate(x0)}</text><text x="${W - R}" y="${H - 6}" text-anchor="end">${fmtDate(x1)}</text>
-    <polyline class="ln" points="${w.map(e => `${X(e.start)},${Y(e.data.weight)}`).join(' ')}"/>
-    ${w.map((e, i) => `<circle class="pt" cx="${X(e.start)}" cy="${Y(e.data.weight)}" r="${sel === i ? 6 : 4.5}"/><circle cx="${X(e.start)}" cy="${Y(e.data.weight)}" r="16" fill="transparent" data-action="wpt" data-i="${i}"/>`).join('')}
-  </svg><div class="readout">${sel != null && w[sel] ? `${fmtDate(w[sel].start)}: <b>${weightOut(w[sel].data.weight)}</b>` : 'Tap a point for details'}</div>`;
+  const path = (arr) => arr.map((v, i) => `${i ? 'L' : 'M'}${round(X(ages[i]), 1)},${round(Y(v), 1)}`).join('');
+  const band = (lo, hi) => `${path(curves[hi])}${[...curves[lo]].reverse().map((v, i) => `L${round(X(ages[N - i]), 1)},${round(Y(v), 1)}`).join('')}Z`;
+  // Axes
+  const ys = niceStep(y1 - y0), yt = [];
+  for (let v = Math.ceil(y0 / ys) * ys; v <= y1; v += ys) yt.push(round(v, 4));
+  const xs = x1 <= 70 ? 7 : x1 <= 200 ? 30.4375 : x1 <= 400 ? 61 : 91.3, xt = [];
+  for (let d = 0; d <= x1 + 0.5; d += xs) xt.push(d);
+  const xl = d => (d === 0 ? 'Birth' : xs === 7 ? `${Math.round(d / 7)}w` : `${Math.round(d / 30.4375)}m`);
+  const sel = S.sel[k] != null && pts[S.sel[k]] ? S.sel[k] : null;
+  const pSel = sel != null ? pts[sel] : null;
+  return `<svg class="line-chart pct-chart" viewBox="0 0 ${W} ${H}" role="img" aria-label="${G.title} by age compared with WHO percentiles">
+    <path class="band-o" d="${band(3, 97)}"/><path class="band-i" d="${band(15, 85)}"/>
+    ${yt.map((v, i) => `<line class="grid-l" x1="${L}" x2="${W - R}" y1="${Y(v)}" y2="${Y(v)}"/><text x="${L - 6}" y="${Y(v) + 4}" text-anchor="end">${v}${i === yt.length - 1 ? ` ${unit}` : ''}</text>`).join('')}
+    ${xt.map(d => `<text x="${X(d)}" y="${H - 8}" text-anchor="${d === 0 ? 'start' : 'middle'}">${xl(d)}</text>`).join('')}
+    ${BANDS.map(b => `<path class="pc ${b === 50 ? 'mid' : ''}" d="${path(curves[b])}"/><text class="pl" x="${W - R + 4}" y="${Y(curves[b][N]) + 4}">${b}${b === 3 ? 'rd' : 'th'}</text>`).join('')}
+    ${pts.length > 1 ? `<polyline class="ln" points="${pts.map(p => `${X(p.days)},${Y(disp(p.v))}`).join(' ')}"/>` : ''}
+    ${pts.map((p, i) => `<circle class="pt" cx="${X(p.days)}" cy="${Y(disp(p.v))}" r="${sel === i ? 6.5 : 4.5}"/><circle cx="${X(p.days)}" cy="${Y(disp(p.v))}" r="16" fill="transparent" data-action="gpt" data-m="${k}" data-i="${i}"/>`).join('')}
+  </svg>
+  <div class="readout">${pSel ? `${fmtDate(pSel.e.start)} · ${ageLabel(pSel.days)}: <b>${G.out(pSel.e.data[k])}</b> · ${pctLabel(pSel.pct)}` : 'Shaded: 3rd–97th and 15th–85th percentiles. Tap a point for details.'}</div>`;
 }
 
 // ---------- Settings ----------
@@ -703,7 +887,8 @@ function renderSettings() {
     <div class="card">
       <label class="field"><span>Name</span><input id="setName" value="${esc(st.babyName)}" autocomplete="off"></label>
       <label class="field" style="margin-bottom:4px"><span>Birth date & time</span><input id="setBirth" type="datetime-local" value="${st.birth ? toLocalInput(st.birth) : ''}"></label>
-      <div class="note" style="margin-top:4px">Used for day-of-life diaper goals and age-based sleep predictions.</div>
+      <div class="set-row"><div><div class="k">Sex</div><div class="d">For the WHO growth percentiles</div></div><div class="mini-seg">${[['girl', 'Girl'], ['boy', 'Boy']].map(([v, l]) => `<button data-action="set-sex" data-val="${v}" class="${st.sex === v ? 'on' : ''}">${l}</button>`).join('')}</div></div>
+      <div class="note" style="margin-top:4px">Used for day-of-life diaper goals, age-based sleep predictions and growth percentiles.</div>
     </div>
     ${renderSyncCard()}
     <h2>Preferences</h2>
@@ -1131,8 +1316,10 @@ const ACTIONS = {
   'sum-mode': async b => { S.settings.sumMode = b.dataset.mode; await saveSettings(); render(); },
   filter: b => { S.filter = b.dataset.f; render(); },
   'more-days': () => { S.days += 7; render(); },
+  'plan-all': () => { S.planAll = true; render(); },
   bar: b => { S.sel[b.dataset.m] = S.sel[b.dataset.m] === +b.dataset.i ? null : +b.dataset.i; render(); },
-  wpt: b => { S.sel.weight = +b.dataset.i; render(); },
+  gpt: b => { S.sel[b.dataset.m] = S.sel[b.dataset.m] === +b.dataset.i ? null : +b.dataset.i; render(); },
+  'set-sex': async b => { S.settings.sex = b.dataset.val; await saveProfile(); render(); },
   set: async b => { S.settings[b.dataset.key] = b.dataset.val; await saveSettings(); render(); },
   'export-json': exportJSON,
   'export-csv': exportCSV,
